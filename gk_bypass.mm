@@ -1,7 +1,8 @@
 // gk_bypass.mm
+// Bypasses GKLocalPlayer_SetAuthenticateHandler + GKLocalPlayer_GetIsAuthenticated
 // SetAuthenticateHandler: manual B-patch (Substrate can't trampoline this slot
-// under LiveContainer's code-signing model — orig returns 0x0 every time).
-// GetIsAuthenticated: MSHookFunction still works fine, keep it.
+// under LiveContainer's code-signing model).
+// GetIsAuthenticated: MSHookFunction (works fine).
 
 #import <Foundation/Foundation.h>
 #import <AudioToolbox/AudioToolbox.h>
@@ -14,6 +15,7 @@
 #include <dlfcn.h>
 #include <signal.h>
 #include <execinfo.h>
+#include <string.h>
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
 #include <sys/mman.h>
@@ -69,6 +71,10 @@ static void hooked_SetAuthenticateHandler(
     GKW_OnAuthenticate onAuthenticate,
     GKW_OnAuthenticateError onAuthenticateError
 ) {
+    // raw write — first thing, before anything else can fault
+    const char *probe = "[gk_bypass] HOOK_PROBE\n";
+    write(g_log, probe, 23);
+
     logline("[gk_bypass] SetAuthenticateHandler fired — taskId=%lld\n", (long long)taskId);
     NSLog(@"[gk_bypass] SetAuthenticateHandler fired taskId=%lld", (long long)taskId);
     if (onAuthenticate) {
@@ -83,24 +89,20 @@ static bool hooked_GetIsAuthenticated(void * _Nonnull * _Nonnull pointer) {
 
 // ── vmoffsets (export trie of uploaded GKW binary) ───────────────────────────
 //   _GKLocalPlayer_SetAuthenticateHandler = 0x18518
-//   real prologue (+4, past B #1 stub)    = 0x1851c  ← we patch here
+//   real prologue (+4, past B #1 stub)    = 0x1851c  ← patch site
 //   _GKLocalPlayer_GetIsAuthenticated     = 0x18c34
 static const uintptr_t kSetHandler_vmoffset      = 0x18518;
 static const uintptr_t kSetHandler_prologue_skip = 4;
 static const uintptr_t kGetIsAuth_vmoffset       = 0x18c34;
 
-// ── manual B-patch via vm_protect + mach vm_write ────────────────────────────
-// Uses mach vm_write so we don't fight the iOS W^X page policy with mprotect.
-// No orig saved — we're replacing the whole function, not wrapping it.
+// ── manual B-patch ────────────────────────────────────────────────────────────
 static bool patch_branch(void *patch_site, void *target_fn) {
     uintptr_t src = (uintptr_t)patch_site;
     uintptr_t dst = (uintptr_t)target_fn;
     int64_t delta = (int64_t)(dst - src);
 
-    // B instruction range: ±128 MB
-    if (delta > 0x7FFFFFFLL || delta < -0x8000000LL) {
-        logline("[gk_bypass] patch_branch: delta %lld out of B range, need trampoline\n",
-                (long long)delta);
+    if (delta > 0x7FFFFFFll || delta < -0x8000000ll) {
+        logline("[gk_bypass] patch_branch: delta %lld out of B range\n", (long long)delta);
         return false;
     }
 
@@ -111,7 +113,6 @@ static bool patch_branch(void *patch_site, void *target_fn) {
     mach_port_t task = mach_task_self();
     uintptr_t page   = src & ~(uintptr_t)(PAGE_SIZE - 1);
 
-    // make page RW
     kern_return_t kr = vm_protect(task, page, PAGE_SIZE, FALSE,
                                   VM_PROT_READ | VM_PROT_WRITE);
     if (kr != KERN_SUCCESS) {
@@ -119,26 +120,19 @@ static bool patch_branch(void *patch_site, void *target_fn) {
         return false;
     }
 
-    // write the B instruction
     kr = vm_write(task, src, (vm_offset_t)&insn, sizeof(insn));
     if (kr != KERN_SUCCESS) {
         logline("[gk_bypass] vm_write failed: %d\n", kr);
-        // restore RX before bailing
         vm_protect(task, page, PAGE_SIZE, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
         return false;
     }
 
-    // restore RX
     kr = vm_protect(task, page, PAGE_SIZE, FALSE,
                     VM_PROT_READ | VM_PROT_EXECUTE);
-    if (kr != KERN_SUCCESS) {
+    if (kr != KERN_SUCCESS)
         logline("[gk_bypass] vm_protect RX restore failed: %d\n", kr);
-        // not fatal — instruction is written
-    }
 
-    // flush i-cache so the CPU sees the new instruction
     sys_icache_invalidate((void *)src, sizeof(insn));
-
     logline("[gk_bypass] patch_branch: success\n");
     return true;
 }
@@ -188,10 +182,17 @@ static void init(void) {
     // ── SetAuthenticateHandler: manual B-patch ────────────────────────────────
     bool set_ok = patch_branch(set_target, (void *)hooked_SetAuthenticateHandler);
     logline("[gk_bypass] SetAuthenticateHandler patch: %s\n", set_ok ? "OK" : "FAILED");
+
+    // verify the instruction actually survived — if this reads back as ff 03 02 d1
+    // the page was restored under us and we need a different approach
+    uint32_t written = 0;
+    memcpy(&written, set_target, 4);
+    logline("[gk_bypass] verify patch read-back: 0x%08x\n", written);
+
     if (!set_ok)
         NSLog(@"[gk_bypass] ERROR: SetAuthenticateHandler patch failed");
     else
-        NSLog(@"[gk_bypass] SetAuthenticateHandler patched OK");
+        NSLog(@"[gk_bypass] SetAuthenticateHandler patched OK, read-back=0x%08x", written);
 
     // ── GetIsAuthenticated: MSHookFunction (works fine here) ──────────────────
     MSHookFunction(get_target,
