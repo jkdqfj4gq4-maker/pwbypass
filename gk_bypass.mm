@@ -1,8 +1,3 @@
-// gk_bypass.mm
-// GameKitWrapper GKLocalPlayer_SetAuthenticateHandler bypass
-// Fires onAuthenticate immediately with null player — skips Game Center sign-in UI
-// GKLocalPlayer_GetIsAuthenticated spoofed to return YES
-
 #import <Foundation/Foundation.h>
 #include <stdint.h>
 #include <stdbool.h>
@@ -33,8 +28,9 @@ static bool hooked_GetIsAuthenticated(void** pointer) {
         (const void*)(unsigned long)&_replacee \
     };
 
-extern "C" void GKLocalPlayer_SetAuthenticateHandler(int64_t, void*, void*);
-extern "C" bool GKLocalPlayer_GetIsAuthenticated(void**);
+// weak — linker won't error; dyld resolves against GameKitWrapper at runtime
+extern "C" __attribute__((weak)) void GKLocalPlayer_SetAuthenticateHandler(int64_t, void*, void*);
+extern "C" __attribute__((weak)) bool GKLocalPlayer_GetIsAuthenticated(void**);
 
 DYLD_INTERPOSE(hooked_SetAuthenticateHandler, GKLocalPlayer_SetAuthenticateHandler)
 DYLD_INTERPOSE(hooked_GetIsAuthenticated,     GKLocalPlayer_GetIsAuthenticated)
