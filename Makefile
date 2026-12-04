@@ -6,9 +6,8 @@ include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME := gk_bypass
 
-# fishhook removed — using MSHookFunction via CydiaSubstrate
 gk_bypass_FILES := gk_bypass.mm
-gk_bypass_FRAMEWORKS := Foundation AudioToolbox
+gk_bypass_FRAMEWORKS := Foundation AudioToolbox GameKit
 gk_bypass_LDFLAGS := -install_name @rpath/gk_bypass.dylib \
                      -Wl,-undefined,dynamic_lookup
 
