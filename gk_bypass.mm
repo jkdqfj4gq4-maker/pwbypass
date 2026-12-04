@@ -1,7 +1,7 @@
 // gk_bypass.mm
-// GKLocalPlayer_SetAuthenticateHandler + GKLocalPlayer_GetIsAuthenticated bypass
-// Pattern: direct clone of bully_redirect init style — sync rebind in constructor,
-// log file in Documents, vibrate on load to confirm injection.
+// Bypasses GKLocalPlayer_SetAuthenticateHandler + GKLocalPlayer_GetIsAuthenticated
+// Uses MSHookFunction (CydiaSubstrate) — required because both PW and GKW use
+// LC_DYLD_CHAINED_FIXUPS; fishhook's GOT scan cannot see those slots.
 
 #import <Foundation/Foundation.h>
 #import <AudioToolbox/AudioToolbox.h>
@@ -11,13 +11,14 @@
 #include <stdarg.h>
 #include <unistd.h>
 #include <fcntl.h>
-#include <string.h>
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
-#include "fishhook.h"
 
-// ── log file (same pattern as bully_redirect) ─────────────────────────────────
+// ── Substrate ─────────────────────────────────────────────────────────────────
+// Already loaded by LiveContainer/TweakLoader — just declare what we need
+extern "C" void MSHookFunction(void *symbol, void *replace, void **result);
 
+// ── log file ──────────────────────────────────────────────────────────────────
 static int g_log = -1;
 
 static void logline(const char *fmt, ...) {
@@ -29,16 +30,15 @@ static void logline(const char *fmt, ...) {
     if (n > 0) write(g_log, b, (size_t)(n < (int)sizeof b ? n : (int)sizeof b - 1));
 }
 
-// ── typedefs ─────────────────────────────────────────────────────────────────
-
+// ── typedefs from GameKitWrapper-Swift.h ─────────────────────────────────────
 typedef void (*GKW_OnAuthenticate)(int64_t taskId, void * _Nullable playerPtr);
-typedef void (*GKW_OnAuthenticateError)(int64_t taskId, void * _Nonnull * _Nonnull errorPtr);
+typedef void (*GKW_OnAuthenticateError)(int64_t taskId, NSError * _Nonnull * _Nonnull errorPtr);
 
+// ── originals ─────────────────────────────────────────────────────────────────
 static void (*orig_SetAuthenticateHandler)(int64_t, GKW_OnAuthenticate, GKW_OnAuthenticateError) = NULL;
 static bool (*orig_GetIsAuthenticated)(void * _Nonnull * _Nonnull) = NULL;
 
 // ── replacements ──────────────────────────────────────────────────────────────
-
 static void hooked_SetAuthenticateHandler(
     int64_t taskId,
     GKW_OnAuthenticate onAuthenticate,
@@ -48,21 +48,21 @@ static void hooked_SetAuthenticateHandler(
             (long long)taskId);
     NSLog(@"[gk_bypass] SetAuthenticateHandler called — taskId=%lld", (long long)taskId);
     if (onAuthenticate) {
+        // NULL playerPtr = guest / no GC account — game proceeds without sign-in UI
         onAuthenticate(taskId, NULL);
     }
+    // original intentionally NOT called
 }
 
 static bool hooked_GetIsAuthenticated(void * _Nonnull * _Nonnull pointer) {
     logline("[gk_bypass] GetIsAuthenticated called — returning YES\n");
-    NSLog(@"[gk_bypass] GetIsAuthenticated called — returning YES");
     return true;
 }
 
 // ── constructor ───────────────────────────────────────────────────────────────
-
 __attribute__((constructor))
 static void init(void) {
-    // ── open log file, same as bully_redirect ────────────────────────────────
+    // open log
     @autoreleasepool {
         NSString *docs = NSSearchPathForDirectoriesInDomains(
             NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
@@ -76,41 +76,50 @@ static void init(void) {
     logline("[gk_bypass] loaded pid=%d\n", (int)getpid());
     NSLog(@"[gk_bypass] loaded");
 
-    // ── log every loaded image so we can see if GKW is even present ──────────
-    uint32_t count = _dyld_image_count();
-    logline("[gk_bypass] dyld image count=%u\n", count);
-    for (uint32_t i = 0; i < count; i++) {
-        const char *name = _dyld_get_image_name(i);
-        if (name) logline("  image[%u] %s\n", i, name);
+    // ── resolve symbols via dlsym against GKW image ──────────────────────────
+    // RTLD_DEFAULT searches all loaded images — GKW is already loaded before us
+    void *sym_set = dlsym(RTLD_DEFAULT, "GKLocalPlayer_SetAuthenticateHandler");
+    void *sym_get = dlsym(RTLD_DEFAULT, "GKLocalPlayer_GetIsAuthenticated");
+
+    logline("[gk_bypass] dlsym SetAuthenticateHandler = %p\n", sym_set);
+    logline("[gk_bypass] dlsym GetIsAuthenticated     = %p\n", sym_get);
+
+    if (!sym_set || !sym_get) {
+        // Try opening GKW handle explicitly as fallback
+        const char *gkw_path =
+            "/private/var/mobile/Containers/Data/Application/"
+            "E6E95FC6-8828-44E4-9A65-AA777E85A796/Documents/Applications/"
+            "com.kukouri.portalworlds.app/Frameworks/GameKitWrapper.framework/GameKitWrapper";
+        void *handle = dlopen(gkw_path, RTLD_NOLOAD | RTLD_NOW);
+        logline("[gk_bypass] dlopen(NOLOAD) handle=%p\n", handle);
+        if (handle) {
+            if (!sym_set) sym_set = dlsym(handle, "GKLocalPlayer_SetAuthenticateHandler");
+            if (!sym_get) sym_get = dlsym(handle, "GKLocalPlayer_GetIsAuthenticated");
+            logline("[gk_bypass] after handle dlsym: set=%p get=%p\n", sym_set, sym_get);
+        }
     }
 
-    // ── sync rebind — same call site pattern as bully_redirect ───────────────
-    struct rebinding bindings[] = {
-        {
-            "GKLocalPlayer_SetAuthenticateHandler",
-            (void *)hooked_SetAuthenticateHandler,
-            (void **)&orig_SetAuthenticateHandler
-        },
-        {
-            "GKLocalPlayer_GetIsAuthenticated",
-            (void *)hooked_GetIsAuthenticated,
-            (void **)&orig_GetIsAuthenticated
-        },
-    };
-
-    rebind_symbols(bindings, 2);
-
-    if (orig_SetAuthenticateHandler != NULL) {
-        logline("[gk_bypass] hooks installed — orig_SetAuthenticateHandler=%p\n",
+    // ── hook with MSHookFunction ──────────────────────────────────────────────
+    if (sym_set) {
+        MSHookFunction(sym_set,
+                       (void *)hooked_SetAuthenticateHandler,
+                       (void **)&orig_SetAuthenticateHandler);
+        logline("[gk_bypass] MSHookFunction SetAuthenticateHandler — orig=%p\n",
                 orig_SetAuthenticateHandler);
-        NSLog(@"[gk_bypass] hooks installed");
+        NSLog(@"[gk_bypass] hooked SetAuthenticateHandler, orig=%p", orig_SetAuthenticateHandler);
     } else {
-        logline("[gk_bypass] WARNING: orig_SetAuthenticateHandler still NULL after rebind\n");
-        logline("[gk_bypass] GKW may not be loaded yet or symbol name is different\n");
-        NSLog(@"[gk_bypass] WARNING: hooks not installed — symbol not in GOT");
+        logline("[gk_bypass] ERROR: could not resolve GKLocalPlayer_SetAuthenticateHandler\n");
+        NSLog(@"[gk_bypass] ERROR: SetAuthenticateHandler symbol not found");
     }
 
-    // ── vibrate to confirm dylib executed (same as bully_redirect) ───────────
+    if (sym_get) {
+        MSHookFunction(sym_get,
+                       (void *)hooked_GetIsAuthenticated,
+                       (void **)&orig_GetIsAuthenticated);
+        logline("[gk_bypass] MSHookFunction GetIsAuthenticated — orig=%p\n",
+                orig_GetIsAuthenticated);
+    }
+
     AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
     logline("[gk_bypass] init complete\n");
 }
