@@ -1,7 +1,7 @@
 Package: com.yourname.gkbypass
 Name: GK Bypass
 Depends: mobilesubstrate
-Version: 1.0.0
+Version: 1.0.1
 Architecture: iphoneos-arm64
 Description: GameKit authentication bypass for Pixel Worlds via LiveContainer
 Maintainer: you
