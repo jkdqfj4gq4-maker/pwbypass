@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <string.h>
 #include "fishhook.h"
@@ -30,7 +31,6 @@ static void hooked_SetAuthenticateHandler(
     if (onAuthenticate) {
         onAuthenticate(taskId, NULL);
     }
-    // original intentionally not called — we own this entirely
 }
 
 static bool hooked_GetIsAuthenticated(void * _Nonnull * _Nonnull pointer) {
@@ -43,7 +43,6 @@ static bool hooked_GetIsAuthenticated(void * _Nonnull * _Nonnull pointer) {
 static void image_added(const struct mach_header *mh, intptr_t slide) {
     if (g_hooked) return;
 
-    // Dl_info on the header gives us the image path
     Dl_info info;
     if (!dladdr(mh, &info) || !info.dli_fname) return;
     if (!strstr(info.dli_fname, "GameKitWrapper")) return;
@@ -78,7 +77,5 @@ static void image_added(const struct mach_header *mh, intptr_t slide) {
 __attribute__((constructor))
 static void init(void) {
     NSLog(@"[gk_bypass] loaded — registering dyld image callback");
-    // _dyld_register_func_for_add_image fires immediately for every already-loaded
-    // image, then again each time a new one loads — covers both early and late GKW load
     _dyld_register_func_for_add_image(image_added);
 }
