@@ -1,14 +1,32 @@
 // gk_bypass.mm
-// Both bypasses now go through ObjC method swizzling only — no executable
-// page is ever written, so there is no W^X/codesigning kill to worry about.
-// GetIsAuthenticated is NOT hooked directly: confirmed from GameKitWrapper's
-// symbol table that GKLocalPlayer_GetIsAuthenticated(pointer:) delegates to
-// -[GKLocalPlayer isAuthenticated] via objc_msgSend, so swizzling that one
-// ObjC getter covers both the Swift C-export and any direct ObjC caller.
+//
+// Three ObjC method swizzles, all page-free (method_setImplementation only
+// rewrites a pointer in a class's method list, never an executable page, so
+// none of this needs JIT/jailbreak and none of it triggers the W^X kill the
+// earlier MSHookFunction/vmoffset approach hit).
+//
+// 1) -[GKLocalPlayer setAuthenticateHandler:]  — fires the handler block with
+//    (nil, nil, nil) immediately, so no sign-in sheet is ever requested.
+// 2) -[GKLocalPlayer isAuthenticated]          — forced YES. Confirmed from
+//    GameKitWrapper's symbol table that GKLocalPlayer_GetIsAuthenticated(
+//    pointer:) delegates to this getter via objc_msgSend, so hooking it here
+//    covers that Swift C-export too.
+// 3) -[UIViewController presentViewController:animated:completion:]  — safety
+//    net. Suppresses presentation of anything whose class is GameKit-prefixed
+//    ("GK..."), in case (1) loses a race with GameKitWrapper's own init or
+//    with an early SetAuthenticateHandler call from the game and a real
+//    sign-in VC gets created before swizzle #1 is installed.
+//
+// UNVERIFIED: whether the sign-in prompt you're still seeing is a GK*-
+// prefixed UIViewController at all, versus a system-level (SpringBoard/gamed)
+// alert that no in-process hook can reach. Swizzle #3 logs the class name of
+// everything presented so the next run's gk_bypass.txt will show which case
+// this is — read that log before assuming this patch fixed it.
 
 #import <Foundation/Foundation.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <GameKit/GameKit.h>
+#import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #include <stdint.h>
 #include <stdbool.h>
@@ -30,7 +48,11 @@ static void logline(const char *fmt, ...) {
     if (n > 0) write(g_log, b, (size_t)(n < (int)sizeof b ? n : (int)sizeof b - 1));
 }
 
-// ── crash handler (kept; harmless now, but won't catch a codesigning kill) ──
+// ── crash handler ─────────────────────────────────────────────────────────
+// Kept for anything unrelated to codesigning (null derefs, etc). It will NOT
+// catch a kernel codesigning kill from an executable-page write — that is not
+// delivered as a catchable signal. None of the three swizzles below write to
+// a code page, so this handler should stay quiet with this patch.
 static void crash_handler(int sig, siginfo_t *info, void *ctx) {
     logline("[gk_bypass] CRASH sig=%d fault_addr=%p\n", sig, info->si_addr);
     void *frames[32];
@@ -55,7 +77,7 @@ static void install_crash_handler(void) {
     sigaction(SIGILL,  &sa, NULL);
 }
 
-// ── swizzle 1: -setAuthenticateHandler: (unchanged, already confirmed working) ──
+// ── swizzle 1: -setAuthenticateHandler: ──────────────────────────────────
 static void (*orig_setAuthenticateHandler)(id, SEL, id) = NULL;
 
 static void swizzled_setAuthenticateHandler(id self, SEL _cmd, id handler) {
@@ -73,59 +95,93 @@ static void swizzled_setAuthenticateHandler(id self, SEL _cmd, id handler) {
     // original intentionally not called
 }
 
-// ── swizzle 2: -isAuthenticated (NEW — this is what actually backs
-//    GKLocalPlayer_GetIsAuthenticated, per the objc_msgSend$isAuthenticated
-//    stub found in GameKitWrapper's symbol table) ──────────────────────────
+// ── swizzle 2: -isAuthenticated ──────────────────────────────────────────
 static BOOL (*orig_isAuthenticated)(id, SEL) = NULL;
 
 static BOOL swizzled_isAuthenticated(id self, SEL _cmd) {
     logline("[gk_bypass] swizzled isAuthenticated self=%p -> YES\n", (void *)self);
     return YES;
-    // orig_isAuthenticated is kept in case you want a real/debug readback later;
+    // orig_isAuthenticated kept for a possible debug readback later;
     // intentionally not called here.
 }
 
-static void install_objc_swizzle(void) {
-    Class cls = objc_getClass("GKLocalPlayer");
-    if (!cls) {
-        logline("[gk_bypass] swizzle: GKLocalPlayer class not found\n");
-        NSLog(@"[gk_bypass] swizzle: GKLocalPlayer not found");
-        return;
+// ── swizzle 3: -presentViewController:animated:completion: (safety net) ──
+static void (*orig_presentViewController)(id, SEL, UIViewController *, BOOL, void (^)(void)) = NULL;
+
+static void swizzled_presentViewController(id self, SEL _cmd,
+                                            UIViewController *vcToPresent,
+                                            BOOL animated,
+                                            void (^completion)(void)) {
+    NSString *cls = NSStringFromClass([vcToPresent class]);
+    logline("[gk_bypass] presentViewController: class=%s\n", cls.UTF8String);
+    NSLog(@"[gk_bypass] presentViewController: class=%@", cls);
+
+    // GameKit's private sign-in/UI classes are prefixed "GK". Anything else
+    // (the game's own UI) passes through untouched.
+    if ([cls hasPrefix:@"GK"]) {
+        logline("[gk_bypass] suppressed presentation of %s\n", cls.UTF8String);
+        if (completion) completion();  // don't leave the caller's flow hanging
+        return;  // never actually shown
     }
 
-    // setAuthenticateHandler:
-    {
-        SEL sel = NSSelectorFromString(@"setAuthenticateHandler:");
-        Method m = class_getInstanceMethod(cls, sel);
-        if (m) {
-            orig_setAuthenticateHandler = (void (*)(id, SEL, id))method_getImplementation(m);
-            method_setImplementation(m, (IMP)swizzled_setAuthenticateHandler);
-            logline("[gk_bypass] swizzle: setAuthenticateHandler: replaced, orig=%p\n",
-                    (void *)orig_setAuthenticateHandler);
-        } else {
-            logline("[gk_bypass] swizzle: setAuthenticateHandler: method not found\n");
+    orig_presentViewController(self, _cmd, vcToPresent, animated, completion);
+}
+
+// ── install ───────────────────────────────────────────────────────────────
+static void install_objc_swizzle(void) {
+    // GKLocalPlayer: setAuthenticateHandler: and isAuthenticated
+    Class gkCls = objc_getClass("GKLocalPlayer");
+    if (!gkCls) {
+        logline("[gk_bypass] swizzle: GKLocalPlayer class not found\n");
+        NSLog(@"[gk_bypass] swizzle: GKLocalPlayer not found");
+    } else {
+        {
+            SEL sel = NSSelectorFromString(@"setAuthenticateHandler:");
+            Method m = class_getInstanceMethod(gkCls, sel);
+            if (m) {
+                orig_setAuthenticateHandler = (void (*)(id, SEL, id))method_getImplementation(m);
+                method_setImplementation(m, (IMP)swizzled_setAuthenticateHandler);
+                logline("[gk_bypass] swizzle: setAuthenticateHandler: replaced, orig=%p\n",
+                        (void *)orig_setAuthenticateHandler);
+            } else {
+                logline("[gk_bypass] swizzle: setAuthenticateHandler: method not found\n");
+            }
+        }
+        {
+            SEL sel = NSSelectorFromString(@"isAuthenticated");
+            Method m = class_getInstanceMethod(gkCls, sel);
+            if (m) {
+                orig_isAuthenticated = (BOOL (*)(id, SEL))method_getImplementation(m);
+                method_setImplementation(m, (IMP)swizzled_isAuthenticated);
+                logline("[gk_bypass] swizzle: isAuthenticated replaced, orig=%p\n",
+                        (void *)orig_isAuthenticated);
+            } else {
+                // If this ever fires, GKLocalPlayer no longer exposes isAuthenticated
+                // as a plain ObjC method in this SDK and GetIsAuthenticated's internal
+                // call path needs re-checking from a fresh symbol dump.
+                logline("[gk_bypass] swizzle: isAuthenticated method NOT FOUND — unverified for this build\n");
+            }
         }
     }
 
-    // isAuthenticated — the actual target
+    // UIViewController: presentViewController:animated:completion: (safety net)
     {
-        SEL sel = NSSelectorFromString(@"isAuthenticated");
-        Method m = class_getInstanceMethod(cls, sel);
+        Class uivcCls = objc_getClass("UIViewController");
+        SEL sel = @selector(presentViewController:animated:completion:);
+        Method m = class_getInstanceMethod(uivcCls, sel);
         if (m) {
-            orig_isAuthenticated = (BOOL (*)(id, SEL))method_getImplementation(m);
-            method_setImplementation(m, (IMP)swizzled_isAuthenticated);
-            logline("[gk_bypass] swizzle: isAuthenticated replaced, orig=%p\n",
-                    (void *)orig_isAuthenticated);
+            orig_presentViewController = (void (*)(id, SEL, UIViewController *, BOOL, void (^)(void)))
+                method_getImplementation(m);
+            method_setImplementation(m, (IMP)swizzled_presentViewController);
+            logline("[gk_bypass] swizzle: presentViewController: replaced, orig=%p\n",
+                    (void *)orig_presentViewController);
         } else {
-            // If this ever fires, GKLocalPlayer no longer exposes isAuthenticated
-            // as a plain ObjC method in this SDK version and GetIsAuthenticated's
-            // internal call path needs re-checking from a fresh symbol dump.
-            logline("[gk_bypass] swizzle: isAuthenticated method NOT FOUND — unverified for this build\n");
+            logline("[gk_bypass] swizzle: presentViewController: method not found\n");
         }
     }
 }
 
-// ── constructor ──────────────────────────────────────────────────────────
+// ── constructor ───────────────────────────────────────────────────────────
 __attribute__((constructor))
 static void init(void) {
     install_crash_handler();
