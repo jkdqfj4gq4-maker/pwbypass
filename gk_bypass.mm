@@ -1,38 +1,36 @@
 // gk_bypass.mm
 // Bypasses GKLocalPlayer_SetAuthenticateHandler + GKLocalPlayer_GetIsAuthenticated
-// in GameKitWrapper.framework using fishhook GOT rebinding.
-// Works inside LiveContainer — no DYLD_INTERPOSE dependency.
+// via fishhook GOT rebinding, installed synchronously on GameKitWrapper image load.
 
 #import <Foundation/Foundation.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <mach-o/dyld.h>
+#include <string.h>
 #include "fishhook.h"
-
-// ── typedefs matching GameKitWrapper-Swift.h exactly ─────────────────────────
 
 typedef void (*GKW_OnAuthenticate)(int64_t taskId, void * _Nullable playerPtr);
 typedef void (*GKW_OnAuthenticateError)(int64_t taskId, void * _Nonnull * _Nonnull errorPtr);
-typedef bool (*GKW_GetIsAuthenticated_fn)(void * _Nonnull * _Nonnull pointer);
-
-// ── original function pointers (populated by fishhook) ───────────────────────
 
 static void (*orig_SetAuthenticateHandler)(int64_t, GKW_OnAuthenticate, GKW_OnAuthenticateError) = NULL;
 static bool (*orig_GetIsAuthenticated)(void * _Nonnull * _Nonnull) = NULL;
 
-// ── replacements ─────────────────────────────────────────────────────────────
+static int g_hooked = 0;
+
+// ── replacements ──────────────────────────────────────────────────────────────
 
 static void hooked_SetAuthenticateHandler(
     int64_t taskId,
     GKW_OnAuthenticate onAuthenticate,
     GKW_OnAuthenticateError onAuthenticateError
 ) {
-    NSLog(@"[gk_bypass] SetAuthenticateHandler hooked — taskId=%lld, firing onAuthenticate(NULL)", (long long)taskId);
+    NSLog(@"[gk_bypass] SetAuthenticateHandler hooked — taskId=%lld, firing onAuthenticate(NULL)",
+          (long long)taskId);
     if (onAuthenticate) {
-        // null playerPtr = no GC account / guest — game should proceed without sign-in UI
         onAuthenticate(taskId, NULL);
     }
-    // original is intentionally NOT called — we replace it entirely
+    // original intentionally not called — we own this entirely
 }
 
 static bool hooked_GetIsAuthenticated(void * _Nonnull * _Nonnull pointer) {
@@ -40,10 +38,18 @@ static bool hooked_GetIsAuthenticated(void * _Nonnull * _Nonnull pointer) {
     return true;
 }
 
-// ── fishhook install with retry ───────────────────────────────────────────────
-// GameKitWrapper loads after us — poll until its symbols appear in the GOT
+// ── dyld image callback ───────────────────────────────────────────────────────
 
-static void try_hook(void) {
+static void image_added(const struct mach_header *mh, intptr_t slide) {
+    if (g_hooked) return;
+
+    // Dl_info on the header gives us the image path
+    Dl_info info;
+    if (!dladdr(mh, &info) || !info.dli_fname) return;
+    if (!strstr(info.dli_fname, "GameKitWrapper")) return;
+
+    NSLog(@"[gk_bypass] GameKitWrapper image detected: %s", info.dli_fname);
+
     struct rebinding bindings[] = {
         {
             "GKLocalPlayer_SetAuthenticateHandler",
@@ -58,27 +64,21 @@ static void try_hook(void) {
     };
 
     rebind_symbols(bindings, 2);
+
+    if (orig_SetAuthenticateHandler != NULL) {
+        g_hooked = 1;
+        NSLog(@"[gk_bypass] hooks installed — orig_SetAuthenticateHandler=%p", orig_SetAuthenticateHandler);
+    } else {
+        NSLog(@"[gk_bypass] WARNING: rebind_symbols ran but orig is still NULL — symbol not in GOT");
+    }
 }
 
-static void poll_hook(void) {
-    // Check every 200ms for up to 10 seconds — covers late GKW load
-    for (int i = 0; i < 50; i++) {
-        try_hook();
-        if (orig_SetAuthenticateHandler != NULL) {
-            NSLog(@"[gk_bypass] hooks installed after %d poll(s)", i + 1);
-            return;
-        }
-        usleep(200000);
-    }
-    NSLog(@"[gk_bypass] WARNING: GKLocalPlayer_SetAuthenticateHandler never appeared in GOT — GameKitWrapper may not be loaded");
-}
+// ── constructor ───────────────────────────────────────────────────────────────
 
 __attribute__((constructor))
 static void init(void) {
-    NSLog(@"[gk_bypass] loaded");
-
-    // Run poll on a background thread so we don't block the main thread / dyld
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
-        poll_hook();
-    });
+    NSLog(@"[gk_bypass] loaded — registering dyld image callback");
+    // _dyld_register_func_for_add_image fires immediately for every already-loaded
+    // image, then again each time a new one loads — covers both early and late GKW load
+    _dyld_register_func_for_add_image(image_added);
 }
