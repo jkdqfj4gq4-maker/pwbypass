@@ -1,7 +1,7 @@
 // gk_bypass.mm
-// Bypasses GKLocalPlayer_SetAuthenticateHandler + GKLocalPlayer_GetIsAuthenticated
-// MSHookFunction on real prologue (+4 past B #1 stub) + in-process crash handler
-// since LiveContainer swallows .ips files.
+// SetAuthenticateHandler: manual B-patch (Substrate can't trampoline this slot
+// under LiveContainer's code-signing model — orig returns 0x0 every time).
+// GetIsAuthenticated: MSHookFunction still works fine, keep it.
 
 #import <Foundation/Foundation.h>
 #import <AudioToolbox/AudioToolbox.h>
@@ -14,7 +14,10 @@
 #include <dlfcn.h>
 #include <signal.h>
 #include <execinfo.h>
+#include <mach/mach.h>
 #include <mach-o/dyld.h>
+#include <sys/mman.h>
+#include <libkern/OSCacheControl.h>
 
 extern "C" void MSHookFunction(void *symbol, void *replace, void **result);
 
@@ -39,7 +42,6 @@ static void crash_handler(int sig, siginfo_t *info, void *ctx) {
             logline("[gk_bypass] frame[%02d] %s\n", i, syms[i]);
         free(syms);
     }
-    // re-raise so LiveContainer still sees the signal
     signal(sig, SIG_DFL);
     raise(sig);
 }
@@ -55,11 +57,10 @@ static void install_crash_handler(void) {
     sigaction(SIGILL,  &sa, NULL);
 }
 
-// ── typedefs from GameKitWrapper-Swift.h ─────────────────────────────────────
+// ── typedefs ──────────────────────────────────────────────────────────────────
 typedef void (*GKW_OnAuthenticate)(int64_t taskId, void * _Nullable playerPtr);
 typedef void (*GKW_OnAuthenticateError)(int64_t taskId, NSError * _Nonnull * _Nonnull errorPtr);
 
-static void (*orig_SetAuthenticateHandler)(int64_t, GKW_OnAuthenticate, GKW_OnAuthenticateError) = NULL;
 static bool (*orig_GetIsAuthenticated)(void * _Nonnull * _Nonnull) = NULL;
 
 // ── replacements ──────────────────────────────────────────────────────────────
@@ -68,28 +69,81 @@ static void hooked_SetAuthenticateHandler(
     GKW_OnAuthenticate onAuthenticate,
     GKW_OnAuthenticateError onAuthenticateError
 ) {
-    logline("[gk_bypass] SetAuthenticateHandler hooked — taskId=%lld\n", (long long)taskId);
-    NSLog(@"[gk_bypass] SetAuthenticateHandler hooked taskId=%lld", (long long)taskId);
+    logline("[gk_bypass] SetAuthenticateHandler fired — taskId=%lld\n", (long long)taskId);
+    NSLog(@"[gk_bypass] SetAuthenticateHandler fired taskId=%lld", (long long)taskId);
     if (onAuthenticate) {
-        // NULL playerPtr = guest / no GC account
-        onAuthenticate(taskId, NULL);
+        onAuthenticate(taskId, NULL);   // NULL = no GC account, skip sign-in sheet
     }
 }
 
 static bool hooked_GetIsAuthenticated(void * _Nonnull * _Nonnull pointer) {
-    logline("[gk_bypass] GetIsAuthenticated hooked — returning YES\n");
+    logline("[gk_bypass] GetIsAuthenticated fired — returning YES\n");
     return true;
 }
 
-// ── GKW image slide ───────────────────────────────────────────────────────────
-// vmoffsets from export trie of the uploaded GKW binary:
+// ── vmoffsets (export trie of uploaded GKW binary) ───────────────────────────
 //   _GKLocalPlayer_SetAuthenticateHandler = 0x18518
-//   real prologue                         = 0x1851c  (+4, past B #1 stub)
+//   real prologue (+4, past B #1 stub)    = 0x1851c  ← we patch here
 //   _GKLocalPlayer_GetIsAuthenticated     = 0x18c34
 static const uintptr_t kSetHandler_vmoffset      = 0x18518;
 static const uintptr_t kSetHandler_prologue_skip = 4;
 static const uintptr_t kGetIsAuth_vmoffset       = 0x18c34;
 
+// ── manual B-patch via vm_protect + mach vm_write ────────────────────────────
+// Uses mach vm_write so we don't fight the iOS W^X page policy with mprotect.
+// No orig saved — we're replacing the whole function, not wrapping it.
+static bool patch_branch(void *patch_site, void *target_fn) {
+    uintptr_t src = (uintptr_t)patch_site;
+    uintptr_t dst = (uintptr_t)target_fn;
+    int64_t delta = (int64_t)(dst - src);
+
+    // B instruction range: ±128 MB
+    if (delta > 0x7FFFFFFLL || delta < -0x8000000LL) {
+        logline("[gk_bypass] patch_branch: delta %lld out of B range, need trampoline\n",
+                (long long)delta);
+        return false;
+    }
+
+    uint32_t insn = (uint32_t)(0x14000000u | (uint32_t)((delta >> 2) & 0x03FFFFFFu));
+    logline("[gk_bypass] patch_branch: site=%p target=%p delta=%lld insn=0x%08x\n",
+            patch_site, target_fn, (long long)delta, insn);
+
+    mach_port_t task = mach_task_self();
+    uintptr_t page   = src & ~(uintptr_t)(PAGE_SIZE - 1);
+
+    // make page RW
+    kern_return_t kr = vm_protect(task, page, PAGE_SIZE, FALSE,
+                                  VM_PROT_READ | VM_PROT_WRITE);
+    if (kr != KERN_SUCCESS) {
+        logline("[gk_bypass] vm_protect RW failed: %d\n", kr);
+        return false;
+    }
+
+    // write the B instruction
+    kr = vm_write(task, src, (vm_offset_t)&insn, sizeof(insn));
+    if (kr != KERN_SUCCESS) {
+        logline("[gk_bypass] vm_write failed: %d\n", kr);
+        // restore RX before bailing
+        vm_protect(task, page, PAGE_SIZE, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
+        return false;
+    }
+
+    // restore RX
+    kr = vm_protect(task, page, PAGE_SIZE, FALSE,
+                    VM_PROT_READ | VM_PROT_EXECUTE);
+    if (kr != KERN_SUCCESS) {
+        logline("[gk_bypass] vm_protect RX restore failed: %d\n", kr);
+        // not fatal — instruction is written
+    }
+
+    // flush i-cache so the CPU sees the new instruction
+    sys_icache_invalidate((void *)src, sizeof(insn));
+
+    logline("[gk_bypass] patch_branch: success\n");
+    return true;
+}
+
+// ── GKW slide ─────────────────────────────────────────────────────────────────
 static uintptr_t get_gkw_slide(void) {
     uint32_t count = _dyld_image_count();
     for (uint32_t i = 0; i < count; i++) {
@@ -106,10 +160,8 @@ static uintptr_t get_gkw_slide(void) {
 // ── constructor ───────────────────────────────────────────────────────────────
 __attribute__((constructor))
 static void init(void) {
-    // crash handler first — before anything else can go wrong
     install_crash_handler();
 
-    // open log
     @autoreleasepool {
         NSString *docs = NSSearchPathForDirectoriesInDomains(
             NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
@@ -133,41 +185,19 @@ static void init(void) {
 
     logline("[gk_bypass] hook targets: set=%p get=%p\n", set_target, get_target);
 
-    // ── byte dump — shows Substrate exactly what it's trampolining ────────────
-    {
-        uint8_t *p = (uint8_t *)set_target;
-        char hex[128]; int pos = 0;
-        for (int i = 0; i < 32; i++)
-            pos += snprintf(hex+pos, sizeof(hex)-pos, "%02x ", p[i]);
-        logline("[gk_bypass] bytes at set_target (+4): %s\n", hex);
-        NSLog(@"[gk_bypass] bytes at set_target: %s", hex);
-    }
-    {
-        uint8_t *p = (uint8_t *)get_target;
-        char hex[128]; int pos = 0;
-        for (int i = 0; i < 32; i++)
-            pos += snprintf(hex+pos, sizeof(hex)-pos, "%02x ", p[i]);
-        logline("[gk_bypass] bytes at get_target: %s\n", hex);
-        NSLog(@"[gk_bypass] bytes at get_target: %s", hex);
-    }
+    // ── SetAuthenticateHandler: manual B-patch ────────────────────────────────
+    bool set_ok = patch_branch(set_target, (void *)hooked_SetAuthenticateHandler);
+    logline("[gk_bypass] SetAuthenticateHandler patch: %s\n", set_ok ? "OK" : "FAILED");
+    if (!set_ok)
+        NSLog(@"[gk_bypass] ERROR: SetAuthenticateHandler patch failed");
+    else
+        NSLog(@"[gk_bypass] SetAuthenticateHandler patched OK");
 
-    // ── hook ──────────────────────────────────────────────────────────────────
-    MSHookFunction(set_target,
-                   (void *)hooked_SetAuthenticateHandler,
-                   (void **)&orig_SetAuthenticateHandler);
-    logline("[gk_bypass] MSHookFunction SetAuthenticateHandler orig=%p\n", orig_SetAuthenticateHandler);
-
+    // ── GetIsAuthenticated: MSHookFunction (works fine here) ──────────────────
     MSHookFunction(get_target,
                    (void *)hooked_GetIsAuthenticated,
                    (void **)&orig_GetIsAuthenticated);
     logline("[gk_bypass] MSHookFunction GetIsAuthenticated orig=%p\n", orig_GetIsAuthenticated);
-
-    if (orig_SetAuthenticateHandler) {
-        NSLog(@"[gk_bypass] SetAuthenticateHandler hooked orig=%p", orig_SetAuthenticateHandler);
-    } else {
-        NSLog(@"[gk_bypass] WARNING: SetAuthenticateHandler orig still NULL");
-        logline("[gk_bypass] WARNING: Substrate still returned NULL for SetAuthenticateHandler orig\n");
-    }
 
     AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
     logline("[gk_bypass] init complete\n");
